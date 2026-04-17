@@ -29,7 +29,8 @@ public class Endpoints {
             "/alarm-toggle",
             "/api/devices/buzzer-system",
             "/api/home/**",
-            "/api/devices/mail-settings/**"
+            "/api/devices/mail-settings/**",
+            "/api/devices/emergency" // 👈 THÊM DÒNG NÀY VÀO ĐÂY
     };
 
     public static final String[] PUBLIC_POST = {
@@ -67,22 +68,24 @@ public class Endpoints {
     // 🔐 ADMIN ONLY (Quản lý kho, quản lý người dùng)
     // ======================
     public static final String[] ADMIN_GET = {
+            "/api/admin/users/all",  // 👈 Danh sách toàn bộ User
             "/api/admin/**",
-            "/api/inventory/**",   // Xem kho linh kiện (Chương 4)
-            "/api/logs/all/**"     // Xem toàn bộ nhật ký hệ thống (Chương 5)
+            "/api/inventory/**",
+            "/api/logs/all/**"
     };
 
     public static final String[] ADMIN_POST = {
             "/api/admin/**",
-            "/api/inventory/**"    // Nhập thêm linh kiện vào kho
-    };
-
-    public static final String[] ADMIN_PUT = {
-            "/api/admin/**",
             "/api/inventory/**"
     };
 
+    public static final String[] ADMIN_PUT = {
+            "/api/admin/users/toggle-status/**", // 👈 Khóa/Mở khóa User
+            "/api/admin/**",
+            "/api/inventory/**"
+    };
     public static final String[] ADMIN_DELETE = {
+            "/api/admin/users/delete/**", // 👈 Xóa User vĩnh viễn
             "/api/admin/**",
             "/api/inventory/**"
     };

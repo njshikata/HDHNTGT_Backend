@@ -28,8 +28,8 @@ public class Device {
     @OneToMany(mappedBy = "device", cascade = CascadeType.ALL)
     private List<Component> components;
     // ---> THÊM CỘT NÀY VÀO <---
-    @Column(length = 6)
-    private String securityPin; // Mật khẩu mặc định 6 số
+    @Column(length = 255)
+    private String securityPin;
     @Column // Bỏ nullable = false
     private Boolean isCustomTextMode = false;
 

@@ -11,6 +11,8 @@ import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter;
 import org.springframework.web.cors.CorsConfiguration;
+import org.springframework.web.cors.CorsConfigurationSource;
+import org.springframework.web.cors.UrlBasedCorsConfigurationSource;
 
 import java.util.List;
 
@@ -20,7 +22,6 @@ public class SecurityConfiguration {
     @Autowired
     private JwtAuthenticationFilter jwtFilter;
 
-    // 🔐 Mã hóa mật khẩu theo chuẩn BCrypt (Chương 4: Bảo mật tài nguyên)
     @Bean
     public BCryptPasswordEncoder passwordEncoder() {
         return new BCryptPasswordEncoder(12);
@@ -28,68 +29,71 @@ public class SecurityConfiguration {
 
     @Bean
     public SecurityFilterChain securityFilterChain(HttpSecurity http) throws Exception {
-
         http
-                // ❌ Vô hiệu hóa CSRF vì chúng ta dùng JWT (Stateless)
+                // ❌ Vô hiệu hóa CSRF
                 .csrf(csrf -> csrf.disable())
 
-                // 🌐 Cấu hình CORS cho phép Frontend truy cập
-                // 🌐 Cấu hình CORS linh hoạt hơn cho Flutter Web và Mobile
-                .cors(cors -> cors.configurationSource(req -> {
-                    CorsConfiguration cfg = new CorsConfiguration();
+                // 🌐 Cấu hình CORS (Dùng Bean corsConfigurationSource bên dưới)
+                .cors(cors -> cors.configurationSource(corsConfigurationSource()))
 
-                    // Sử dụng AllowedOriginPatterns để hỗ trợ wildcard (*)
-                    // và vẫn cho phép AllowCredentials(true)
-                    cfg.setAllowedOriginPatterns(List.of(
-                            "http://localhost:*",       // Cho phép tất cả các port trên localhost (Flutter Web)
-                            "http://127.0.0.1:*",       // Cho phép tất cả các port trên IP local
-                            "http://10.0.2.2:*",        // Cho phép Android Emulator
-                            "*"                         // Hoặc dùng "*" nếu muốn mở hoàn toàn trong lúc Dev
-                    ));
-
-                    cfg.setAllowedMethods(List.of("GET","POST","PUT","PATCH","DELETE","OPTIONS"));
-                    cfg.setAllowedHeaders(List.of("Authorization", "Content-Type", "Accept", "X-Requested-With"));
-                    cfg.setAllowCredentials(true); // Quan trọng để gửi kèm Header/Cookie nếu cần
-                    cfg.setMaxAge(3600L);
-                    return cfg;
-                }))
-
-                // ❌ Không dùng Session (Stateless) - Giảm tải RAM Server (Chương 4)
+                // ❌ Stateless Session (JWT)
                 .sessionManagement(sess ->
                         sess.sessionCreationPolicy(SessionCreationPolicy.STATELESS)
                 )
 
-                // ======================
                 // 🔐 QUY TẮC PHÂN QUYỀN
-                // ======================
                 .authorizeHttpRequests(auth -> auth
-                        // Cho phép các yêu cầu OPTIONS (Pre-flight) đi qua
+                        // 🔑 PHẢI CHO PHÉP OPTIONS (Để trình duyệt đi qua bước Pre-flight)
                         .requestMatchers(HttpMethod.OPTIONS, "/**").permitAll()
 
-                        // 1. Áp dụng các Endpoint công khai
+                        // 1. Các Endpoint công khai (Auth, Sync, ESP32...)
                         .requestMatchers(HttpMethod.GET, Endpoints.PUBLIC_GET).permitAll()
                         .requestMatchers(HttpMethod.POST, Endpoints.PUBLIC_POST).permitAll()
                         .requestMatchers(HttpMethod.PUT, Endpoints.PUBLIC_PUT).permitAll()
 
-                        // 2. Áp dụng cho cả User và Admin
-                        .requestMatchers(HttpMethod.GET, Endpoints.USER_ADMIN_GET).hasAnyRole("USER", "ADMIN")
-                        .requestMatchers(HttpMethod.POST, Endpoints.USER_ADMIN_POST).hasAnyRole("USER", "ADMIN")
+                        // 2. Quyền User + Admin
+                        .requestMatchers(HttpMethod.GET, Endpoints.USER_ADMIN_GET).hasAnyAuthority("USER", "ADMIN")
+                        .requestMatchers(HttpMethod.POST, Endpoints.USER_ADMIN_POST).hasAnyAuthority("USER", "ADMIN")
 
-                        // 3. Chỉ dành riêng cho Admin (Quản lý kho linh kiện & gỡ lỗi hệ thống)
-                        .requestMatchers(HttpMethod.GET, Endpoints.ADMIN_GET).hasRole("ADMIN")
-                        .requestMatchers(HttpMethod.POST, Endpoints.ADMIN_POST).hasRole("ADMIN")
-                        .requestMatchers(HttpMethod.PUT, Endpoints.ADMIN_PUT).hasRole("ADMIN")
-                        .requestMatchers(HttpMethod.DELETE, Endpoints.ADMIN_DELETE).hasRole("ADMIN")
+                        // 3. Quyền Admin Only
+                        .requestMatchers(HttpMethod.GET, Endpoints.ADMIN_GET).hasAuthority("ADMIN")
+                        .requestMatchers(HttpMethod.POST, Endpoints.ADMIN_POST).hasAuthority("ADMIN")
+                        .requestMatchers(HttpMethod.PUT, Endpoints.ADMIN_PUT).hasAuthority("ADMIN")
+                        .requestMatchers(HttpMethod.DELETE, Endpoints.ADMIN_DELETE).hasAuthority("ADMIN")
 
-                        // Tất cả các yêu cầu còn lại phải xác thực mới được vào
                         .anyRequest().authenticated()
                 )
-
                 .httpBasic(httpBasic -> httpBasic.disable());
 
-        // 🛡️ Thêm bộ lọc JWT vào trước bộ lọc xác thực mặc định
+        // 🛡️ Filter JWT
         http.addFilterBefore(jwtFilter, UsernamePasswordAuthenticationFilter.class);
 
         return http.build();
+    }
+
+    // 🌐 BEAN CẤU HÌNH CORS CHI TIẾT
+    @Bean
+    public CorsConfigurationSource corsConfigurationSource() {
+        CorsConfiguration cfg = new CorsConfiguration();
+
+        // Cho phép các nguồn cụ thể (Thêm IP VPS của bạn vào đây)
+        cfg.setAllowedOriginPatterns(List.of(
+                "http://localhost:*",
+                "http://127.0.0.1:*",
+                "http://160.187.229.160",      // Cho phép Flutter Web truy cập
+                "http://160.187.229.160:80",   // Port 80 mặc định
+                "*"                            // Mở rộng tối đa khi đang dev
+        ));
+
+        cfg.setAllowedMethods(List.of("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"));
+        cfg.setAllowedHeaders(List.of("Authorization", "Content-Type", "Accept", "X-Requested-With"));
+
+        // Quan trọng: Nếu setAllowCredentials(true) thì không được dùng dấu "*" đơn lẻ trong setAllowedOrigins
+        cfg.setAllowCredentials(true);
+        cfg.setMaxAge(3600L);
+
+        UrlBasedCorsConfigurationSource source = new UrlBasedCorsConfigurationSource();
+        source.registerCorsConfiguration("/**", cfg);
+        return source;
     }
 }

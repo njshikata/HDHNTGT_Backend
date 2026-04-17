@@ -1,6 +1,7 @@
 package com.example.demo.chucnnang.esp32;
 
 import com.example.demo.chucnnang.DataBanDau.DeviceSyncAllRequest;
+import com.example.demo.chucnnang.esp32.BaoDong.EmergencyRequest;
 import com.example.demo.chucnnang.esp32.Create_Device.DeviceRegistrationRequest;
 import com.example.demo.chucnnang.esp32.LCD.DisplayConfigRequest;
 import com.example.demo.chucnnang.esp32.SwictHT.AssetSecurityRequest;
@@ -26,17 +27,12 @@ public class DeviceController {
 
     @Autowired
     private DeviceService deviceService;
-
-    // --- 1. NHẬN DỮ LIỆU TỪ ESP32 (POST) ---
-    // Endpoint này Public: ESP32 gọi liên tục để lưu lịch sử
     @PostMapping("/sync")
     public ResponseEntity<String> receiveDataFromESP32(@RequestBody DeviceSyncRequest request) {
 //        System.out.println("VIP LOG: Nhan du lieu tu ESP32 - MAC: " + request.getMacAddress());
         deviceService.handleDeviceSync(request);
         return ResponseEntity.ok("Backend da tiep nhan lich su!");
     }
-
-    // --- 2. TRẢ DỮ LIỆU CHO FRONTEND (GET) ---
     // Frontend gọi cái này để lấy trạng thái mới nhất của tất cả linh kiện
     @GetMapping("/latest/{macAddress}")
     public ResponseEntity<List<DeviceLogResponse>> getLatestStatus(@PathVariable String macAddress) {
@@ -210,6 +206,15 @@ public class DeviceController {
         deviceService.handleSecurityMailLogic(mac, "ASSET");
         return ResponseEntity.ok("Theft alert processed");
     }
-
+    // --- API MỚI: BẬT/TẮT CHẾ ĐỘ KHẨN CẤP ---
+    @PutMapping("/emergency")
+    public ResponseEntity<String> setEmergencyMode(@RequestBody EmergencyRequest request) {
+        try {
+            String newStatus = deviceService.setEmergencyMode(request.getMacAddress(), request.isEmergency());
+            return ResponseEntity.ok("Chế độ khẩn cấp đã được " + (request.isEmergency() ? "BẬT" : "TẮT"));
+        } catch (Exception e) {
+            return ResponseEntity.badRequest().body(e.getMessage());
+        }
+    }
 
 }

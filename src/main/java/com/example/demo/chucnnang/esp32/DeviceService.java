@@ -1,8 +1,10 @@
 package com.example.demo.chucnnang.esp32;
 import com.example.demo.chucnnang.DataBanDau.DeviceSyncAllRequest;
+import com.example.demo.chucnnang.admin.AdminService;
 import com.example.demo.chucnnang.esp32.Create_Device.DeviceRegistrationRequest;
 import com.example.demo.chucnnang.esp32.LCD.DisplayConfigRequest;
 import com.example.demo.chucnnang.esp32.SwictHT.AssetSecurityRequest;
+import com.example.demo.chucnnang.esp32.bamMK.SecurityUtils;
 import com.example.demo.chucnnang.esp32.coi.BuzzerSystemRequest;
 import com.example.demo.chucnnang.esp32.door.DoorCommandRequest;
 import com.example.demo.chucnnang.esp32.gmail.EmailService;
@@ -13,7 +15,6 @@ import com.example.demo.chucnnang.esp32.thietbi.dto.DeviceLogResponse;
 import com.example.demo.chucnnang.esp32.thietbi.dto.DeviceSnapshot;
 import com.example.demo.enity.*;
 import com.example.demo.repository.*;
-import jakarta.persistence.Column;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -29,6 +30,7 @@ public class DeviceService {
     @Autowired private ComponentRepository componentRepository;
     @Autowired private DeviceLogRepository deviceLogRepository;
     @Autowired private EmailService emailService;
+    @Autowired private AdminService adminService;
     private Map<String, LocalDateTime> lockUntilMap = new HashMap<>(); // Lưu thời gian mở khóa
     // Map tạm để lưu số lần nhập sai: Key = MacAddress, Value = Số lần sai
     private Map<String, Integer> failedAttemptsMap = new HashMap<>();
@@ -128,11 +130,7 @@ public class DeviceService {
         // 1. Tìm bản tin mới nhất vừa được lưu vào DB
         DeviceLog globalLatest = deviceLogRepository.findFirstByOrderByCreatedAtDesc()
                 .orElseThrow(() -> new RuntimeException("Chưa có bất kỳ dữ liệu nào được gửi lên!"));
-
-        // 2. Từ bản tin đó, lấy ra MAC Address của thiết bị sở hữu nó
         String macAddress = globalLatest.getComponent().getDevice().getMacAddress();
-
-        // 3. Tận dụng hàm Snapshot bạn đã có để trả về kết quả
         return getDeviceSnapshot(macAddress);
     }
     // 1. LẤY MẬT KHẨU (Cho ESP32 và Frontend)
@@ -151,41 +149,54 @@ public class DeviceService {
                 })
                 .orElse("123456");
     }
-
-    // 2. ĐỔI MẬT KHẨU (Cho Frontend Web/App)
     @Transactional
     public void changeDevicePin(ChangePinRequest request) {
         Device device = deviceRepository.findByMacAddress(request.getMacAddress())
                 .orElseThrow(() -> new RuntimeException("Không tìm thấy thiết bị!"));
 
-        // Lấy mật khẩu hiện tại trong DB, nếu null thì coi như là chuỗi rỗng ""
         String currentPinInDb = (device.getSecurityPin() == null) ? "" : device.getSecurityPin();
 
-        // Chuẩn hóa mật khẩu cũ gửi lên từ Request (null -> "")
-        String oldPinRequest = (request.getOldPin() == null) ? "" : request.getOldPin();
+        // Băm pass cũ từ request để so sánh với pass đã băm trong DB
+        // (Giả sử Frontend gửi pass thô, nếu Frontend gửi pass đã băm thì bỏ hàm băm này đi)
+        String hashedOldPinRequest = SecurityUtils.hashSHA256(request.getOldPin());
 
-        // --- LOGIC FIX: Check pass cũ ---
-        // Cho phép đổi nếu khớp pass cũ HOẶC nếu DB đang trống và request gửi lên cũng trống
-        if (!currentPinInDb.equals(oldPinRequest)) {
+        if (!currentPinInDb.equals(hashedOldPinRequest)) {
             throw new RuntimeException("Mật khẩu cũ không chính xác!");
         }
 
-        // Check pass mới phải đúng 6 chữ số
-        if (request.getNewPin() == null || request.getNewPin().length() != 6 || !request.getNewPin().matches("\\d+")) {
-            throw new RuntimeException("Mật khẩu mới phải là chuỗi đúng 6 chữ số!");
+        // Kiểm tra định dạng pass mới (trước khi băm)
+        if (request.getNewPin() == null || request.getNewPin().length() != 6) {
+            throw new RuntimeException("Mật khẩu mới phải đúng 6 ký tự!");
         }
 
-        // Lưu pass mới
-        device.setSecurityPin(request.getNewPin());
+        // BĂM MẬT KHẨU MỚI TRƯỚC KHI LƯU
+        String hashedNewPin = SecurityUtils.hashSHA256(request.getNewPin());
+        device.setSecurityPin(hashedNewPin);
+
         deviceRepository.save(device);
     }
     // 1. Lấy cấu hình hiển thị (Dùng Map hoặc DTO)
     // Hàm lấy cấu hình hiển thị
     // 1. SỬA HÀM getDisplayConfig ĐỂ TRẢ VỀ THÊM alarmStatus
     public Map<String, Object> getDisplayConfig(String macAddress) {
-        Device device = deviceRepository.findByMacAddress(macAddress)
-                .orElseThrow(() -> new RuntimeException("Device not found"));
+        // 1. TÌM HOẶC TỰ ĐỘNG ĐĂNG KÝ THIẾT BỊ MỚI
+        Device device = deviceRepository.findByMacAddress(macAddress).orElseGet(() -> {
+            System.out.println("Phát hiện MAC mới: " + macAddress + ". Đang tự động đăng ký...");
+            Device newDevice = new Device();
+            newDevice.setMacAddress(macAddress);
+            newDevice.setDeviceName("Khóa cửa ACT"); // Hoặc tên gì bạn thích
+            newDevice.setSecurityPin(SecurityUtils.hashSHA256("123456")); // Băm sẵn pass mặc định
+            newDevice.setIsOnline(true);
+            newDevice.setIsBuzzerEnabled(true);
+            newDevice.setDoorStatus("CLOSED");
+            newDevice.setAlarmStatus("OFF");
+            newDevice.setCustomText("ACT SMART HOME");
 
+            // Lưu thẳng vào DB và trả về
+            return deviceRepository.save(newDevice);
+        });
+
+        // 2. LOGIC LẤY DỮ LIỆU CŨ CỦA BẠN (Giữ nguyên)
         Map<String, Object> map = new HashMap<>();
 
         // Nếu bị khóa, ép trạng thái hiển thị là CLOSED để ESP32 đóng chốt ngay lập tức
@@ -195,8 +206,12 @@ public class DeviceService {
         map.put("text", isDeviceLocked(macAddress) ? "SYSTEM LOCKED!" : device.getCustomText());
         map.put("doorStatus", status != null ? status : "CMD_DOOR_CLOSE");
         map.put("alarmStatus", device.getAlarmStatus() != null ? device.getAlarmStatus() : "OFF");
-// 🔥 SỬA DÒNG NÀY: Nếu trong DB bị null thì coi như là true (Bật)
+        // 🔥 SỬA DÒNG NÀY: Nếu trong DB bị null thì coi như là true (Bật)
         map.put("buzzerEnabled", device.getIsBuzzerEnabled() != null ? device.getIsBuzzerEnabled() : true);
+
+        // 🔥 BẠN THÊM ĐÚNG DÒNG NÀY VÀO TRƯỚC LÚC RETURN NHÉ:
+        map.put("doorHash", device.getSecurityPin());
+
         return map;
     }
 
@@ -248,16 +263,11 @@ public class DeviceService {
                 .map(device -> getDeviceSnapshot(device.getMacAddress()))
                 .toList();
     }
-    // 1. SỬA HÀM NÀY: Trả về đầy đủ cấu hình cho ESP32
-
-    // Thêm Map này vào đầu DeviceService
-
-
     @Transactional
     public String executeDoorCommand(DoorCommandRequest request) {
         String mac = request.getMacAddress();
 
-        // KIỂM TRA KHÓA TỔNG (Áp dụng cho mọi lệnh liên quan đến cửa)
+        // 1. KIỂM TRA KHÓA TỔNG
         if (isDeviceLocked(mac)) {
             LocalDateTime lockUntil = lockUntilMap.get(mac);
             long secondsLeft = java.time.Duration.between(LocalDateTime.now(), lockUntil).getSeconds();
@@ -269,34 +279,34 @@ public class DeviceService {
 
         String cmd = request.getCommand();
 
-        // KIỂM TRA MẬT KHẨU KHI MỞ
         if ("CMD_DOOR_OPEN".equals(cmd)) {
-            String correctPin = (device.getSecurityPin() == null) ? "123456" : device.getSecurityPin();
+            String correctHashedPin = (device.getSecurityPin() == null)
+                    ? SecurityUtils.hashSHA256("123456")
+                    : device.getSecurityPin();
 
-            if (!correctPin.equals(request.getPassword())) {
+            String inputHashedPin = SecurityUtils.hashSHA256(request.getPassword());
+
+            if (!correctHashedPin.equals(inputHashedPin)) {
                 int attempts = failedAttemptsMap.getOrDefault(mac, 0) + 1;
                 failedAttemptsMap.put(mac, attempts);
 
                 if (attempts >= 3) {
-                    lockUntilMap.put(mac, LocalDateTime.now().plusMinutes(5));
+                    lockUntilMap.put(mac, LocalDateTime.now().plusMinutes(5)); // Khóa 5 phút
                     failedAttemptsMap.put(mac, 0);
-
-                    try {
-                        emailService.sendSecurityAlert(mac);
-                    } catch (Exception e) {
-                        System.err.println("Lỗi gửi mail: " + e.getMessage());
-                    }
-
                     device.setAlarmStatus("ON");
                     deviceRepository.save(device);
-                    throw new RuntimeException("SAI 3 LẦN: ĐÃ KHÓA TOÀN BỘ CỬA (THẺ TỪ/BÀN PHÍM/APP) TRONG 5 PHÚT!");
+
+                    // 🔥 GỌI HÀM GỬI MAIL CHUYÊN NGHIỆP TẠI ĐÂY
+                    this.handleSecurityMailLogic(mac, "DOOR"); // Loại "DOOR"
+
+                    throw new RuntimeException("SAI 3 LẦN: KHÓA HỆ THỐNG 5 PHÚT!");
                 }
                 throw new RuntimeException("Mật khẩu sai! Còn " + (3 - attempts) + " lần thử.");
             }
             failedAttemptsMap.put(mac, 0);
         }
 
-        // THỰC THI
+        // Thực thi lệnh OPEN/CLOSE
         if ("CMD_DOOR_OPEN".equals(cmd) || "CMD_DOOR_CLOSE".equals(cmd)) {
             device.setDoorStatus(cmd);
             deviceRepository.save(device);
@@ -426,53 +436,110 @@ public class DeviceService {
     }
     @Transactional
     public void handleSyncAll(DeviceSyncAllRequest request) {
-        // 1. Tìm hoặc tạo thiết bị (Code cũ của bác)
+        // 1. TÌM HOẶC TỰ ĐỘNG ĐĂNG KÝ THIẾT BỊ MỚI
         Device device = deviceRepository.findByMacAddress(request.getMacAddress())
-                .orElseGet(() -> deviceRepository.save(Device.builder()
-                        .macAddress(request.getMacAddress())
-                        .deviceName("Hệ thống An ninh Pro")
-                        .securityPin("123456")
-                        .isOnline(true)
-                        .build()));
+                .orElseGet(() -> {
+                    String shortMac = request.getMacAddress().length() >= 12
+                            ? request.getMacAddress().substring(12)
+                            : request.getMacAddress();
 
-        // 2. Cập nhật trạng thái tổng quát
+                    // Tự động phân loại Tên thiết bị dựa vào dữ liệu gửi lên
+                    String autoName = request.getDoor() != null
+                            ? "Node_AnNinh_" + shortMac
+                            : "Node_BaoChay_" + shortMac;
+
+                    Device newDevice = Device.builder()
+                            .macAddress(request.getMacAddress())
+                            .deviceName(autoName)
+                            .isOnline(true)
+                            .isCustomTextMode(false)
+                            .customText("Hệ Thống Sẵn Sàng")
+                            .doorStatus("CLOSED")
+                            .alarmStatus("OFF")
+                            .securityPin(SecurityUtils.hashSHA256("123456"))
+                            .isBuzzerEnabled(true)
+                            .isIntruderMailEnabled(true)
+                            .isAssetMailEnabled(true)
+                            .build();
+                    return deviceRepository.save(newDevice);
+                });
+
+        // 2. CẬP NHẬT TRẠNG THÁI CHUNG CỦA THIẾT BỊ
         device.setIsOnline(true);
-        if (Boolean.TRUE.equals(request.getIsLocalAlarm())) {
-            device.setAlarmStatus("ON");
-        } else {
-            device.setAlarmStatus("OFF");
+        device.setAlarmStatus(Boolean.TRUE.equals(request.getIsLocalAlarm()) ? "ON" : "OFF");
+
+        if (request.getDoor() != null) {
+            device.setDoorStatus(request.getDoor());
         }
         deviceRepository.save(device);
 
-        // 3. Lưu Log chi tiết (Code cũ của bác)
-        saveComponentLog(device, "CAM_BIEN_LUA", request.getFire().toString(), request.getFire() < 500);
-        saveComponentLog(device, "CAM_BIEN_GAS", request.getGas().toString(), request.getGas() > 3500);
-        saveComponentLog(device, "CHUYEN_DONG_PIR", request.getMotion(), "YES".equals(request.getMotion()));
-        saveComponentLog(device, "HANG_RAO_IR", request.getIr_blocked(), "YES".equals(request.getIr_blocked()));
-        saveComponentLog(device, "RUNG_LAC", request.getVibration(), "YES".equals(request.getVibration()));
-        saveComponentLog(device, "BAO_VE_TAI_SAN", request.getAsset(), "STOLEN!!!".equals(request.getAsset()));
-        saveComponentLog(device, "TRANG_THAI_CUA", request.getDoor(), "OPEN".equals(request.getDoor()));
+        // ====================================================================
+        // 3. ĐĂNG KÝ VÀ CẬP NHẬT LINH KIỆN (CHỈ TẠO KHI CÓ DỮ LIỆU GỬI LÊN)
+        // ====================================================================
 
-        // 🔥 ĐÂY - KHÚC NÀY LÀ KHÚC "KÍCH NỔ" GỬI MAIL ĐÂY BÁC:
-
-        // Nếu có chuyển động PIR
-        if ("YES".equals(request.getMotion())) {
-            this.handleSecurityMailLogic(request.getMacAddress(), "INTRUDER");
+        // --- MẠCH 2 (ESP2): HỆ THỐNG BÁO CHÁY & MÔI TRƯỜNG ---
+        if (request.getFire() != null) {
+            saveComponentLog(device, "CAM_BIEN_LUA", String.valueOf(request.getFire()), request.getFire() < 500);
+            if (request.getFire() < 500) {
+                this.handleSecurityMailLogic(request.getMacAddress(), "FIRE_ALERT");
+            }
+        }
+        if (request.getGas() != null) {
+            saveComponentLog(device, "CAM_BIEN_GAS", String.valueOf(request.getGas()), request.getGas() > 3000);
+        }
+        if (request.getTemp() != null) {
+            saveComponentLog(device, "NHIET_DO", String.valueOf(request.getTemp()), request.getTemp() > 50.0);
+        }
+        if (request.getHumi() != null) {
+            saveComponentLog(device, "DO_AM", String.valueOf(request.getHumi()), false);
+        }
+        if (request.getLight() != null) {
+            // Ghi nhận trạng thái bóng đèn trắng của ESP2
+            saveComponentLog(device, "BONG_DEN_TRANG", request.getLight(), false);
         }
 
-        // Nếu có báo động mất trộm Asset
-        if ("STOLEN!!!".equals(request.getAsset())) {
-            this.handleSecurityMailLogic(request.getMacAddress(), "ASSET");
+        // --- MẠCH 1 (ESP1): HỆ THỐNG KHÓA CỬA & AN NINH ---
+        if (request.getMotion() != null) {
+            // 🔥 XỬ LÝ CẢM BIẾN CHUYỂN ĐỘNG Ở ĐÂY
+            boolean isMotion = "YES".equals(request.getMotion());
+            saveComponentLog(device, "CHUYEN_DONG_PIR", request.getMotion(), isMotion);
+            if (isMotion) {
+                this.handleSecurityMailLogic(request.getMacAddress(), "INTRUDER");
+            }
+        }
+        // Lưu ý: Đã đổi getIr_blocked() thành getIrBlocked() theo chuẩn DTO mới
+        if (request.getIrBlocked() != null) {
+            saveComponentLog(device, "HANG_RAO_IR", request.getIrBlocked(), "YES".equals(request.getIrBlocked()));
+        }
+        if (request.getVibration() != null) {
+            saveComponentLog(device, "RUNG_LAC", request.getVibration(), "YES".equals(request.getVibration()));
+        }
+        if (request.getAsset() != null) {
+            boolean isStolen = "STOLEN!!!".equals(request.getAsset());
+            saveComponentLog(device, "BAO_VE_TAI_SAN", request.getAsset(), isStolen);
+            if (isStolen) {
+                this.handleSecurityMailLogic(request.getMacAddress(), "ASSET");
+            }
         }
     }
 
-    // Hàm phụ trợ lưu log
+    /**
+     * Hàm phụ trợ: Tự động tìm hoặc tạo Linh kiện (Component) sau đó lưu Log
+     */
     private void saveComponentLog(Device device, String name, String val, boolean alarm) {
+        // Tự động đăng ký linh kiện vào bảng Component nếu chưa tồn tại cho Device này
         Component comp = componentRepository.findByNameAndDevice(name, device)
-                .orElseGet(() -> componentRepository.save(Component.builder().name(name).device(device).type("SENSOR").build()));
+                .orElseGet(() -> componentRepository.save(
+                        Component.builder().name(name).device(device).type("SENSOR").build()
+                ));
 
+        // Lưu lịch sử trạng thái
         deviceLogRepository.save(DeviceLog.builder()
-                .component(comp).dataValue(val).isAlarm(alarm).createdAt(LocalDateTime.now()).build());
+                .component(comp)
+                .dataValue(val)
+                .isAlarm(alarm)
+                .createdAt(LocalDateTime.now())
+                .build());
     }
     @Transactional
     public void updateBuzzerSystem(BuzzerSystemRequest request) {
@@ -492,53 +559,48 @@ public class DeviceService {
 
     @Transactional
     public void handleSecurityMailLogic(String mac, String type) {
-        Device device = deviceRepository.findByMacAddress(mac)
-                .orElseThrow(() -> new RuntimeException("Device not found"));
+        // 1. Lấy danh sách những người được Admin cấp quyền "đúng loại"
+        List<String> recipients = adminService.getRecipientsByPermission(type);
+        if (recipients.isEmpty()) return;
 
-        // 2. Kiểm tra cờ cấp phép từ Database
-        boolean isAllowed = "INTRUDER".equals(type)
-                ? (device.getIsIntruderMailEnabled() != null && device.getIsIntruderMailEnabled())
-                : (device.getIsAssetMailEnabled() != null && device.getIsAssetMailEnabled());
+        // 2. Tùy chỉnh Cooldown cho từng loại
+        // "DOOR" thì cooldown 5 phút cho khớp thời gian khóa, còn "PIR/ASSET" thì 2 phút
+        int cooldownMinutes = "DOOR".equals(type) ? 5 : 2;
 
-        if (!isAllowed) return; // Nếu cờ đang false thì thoát luôn
-
-        // 3. Kiểm tra chu kỳ 2 phút (Cooldown)
         String key = mac + "_" + type;
-        LocalDateTime lastSent = lastEmailSentMap.get(key);
-        if (lastSent != null && LocalDateTime.now().isBefore(lastSent.plusMinutes(2))) {
-            return; // Chưa đủ 2 phút kể từ lần gửi trước
+        if (lastEmailSentMap.containsKey(key) &&
+                LocalDateTime.now().isBefore(lastEmailSentMap.get(key).plusMinutes(cooldownMinutes))) {
+            return;
         }
 
-        // 4. Lấy Snapshot hiện tại của thiết bị (Tận dụng hàm bác đã có)
+        // 3. Soạn 3 loại nội dung khác nhau (Đúng ý bác nhé)
+        String subject = "";
+        String alertMsg = "";
+
+        if ("INTRUDER".equals(type)) {
+            subject = "⚠️ CẢNH BÁO: PHÁT HIỆN NGƯỜI LẠ";
+            alertMsg = "Cảm biến PIR phát hiện có người trong khu vực bảo vệ!";
+        } else if ("ASSET".equals(type)) {
+            subject = "🚨 CẢNH BÁO: MẤT TRỘM TÀI SẢN";
+            alertMsg = "Công tắc hành trình báo động: Đồ vật đã bị di chuyển!";
+        } else if ("DOOR".equals(type)) {
+            subject = "🔒 CẢNH BÁO: HỆ THỐNG CỬA BỊ KHÓA";
+            alertMsg = "Nhập sai mật khẩu quá 3 lần. Hệ thống đã tự động khóa 5 phút để bảo mật.";
+        }
+
+        // 4. Gửi Mail
         DeviceSnapshot snapshot = getDeviceSnapshot(mac);
+        String body = "🔔 HỆ THỐNG AN NINH SMART HOME\n"
+                + "----------------------------\n"
+                + alertMsg + "\n"
+                + "Thiết bị: " + snapshot.getDeviceName() + "\n"
+                + "Thời gian: " + LocalDateTime.now() + "\n"
+                + "----------------------------\n"
+                + "Vui lòng trực tiếp hiện trường.";
 
-        // 5. Soạn nội dung báo cáo chi tiết
-        StringBuilder report = new StringBuilder();
-        report.append("--- BÁO CÁO CHI TIẾT THIẾT BỊ ---\n");
-        report.append("📍 Tên: ").append(snapshot.getDeviceName()).append("\n");
-        report.append("🚪 Trạng thái cửa: ").append(snapshot.getDoorStatus()).append("\n");
-        report.append("📢 Còi báo động: ").append(snapshot.getAlarmStatus()).append("\n");
-        report.append("📶 Trạng thái: ").append(snapshot.getIsOnline() ? "ONLINE" : "OFFLINE").append("\n");
-        report.append("\n--- CHI TIẾT CẢM BIẾN ---\n");
-
-        for (var comp : snapshot.getComponents()) {
-            report.append("• ").append(comp.getComponentName())
-                    .append(": ").append(comp.getLatestValue()).append("\n");
-        }
-
-        // 6. Gửi Mail
-        String subject = "INTRUDER".equals(type) ? "⚠️ CẢNH BÁO XÂM NHẬP" : "🚨 CẢNH BÁO MẤT TRỘM";
-        String alertMsg = "INTRUDER".equals(type)
-                ? "Phát hiện có người di chuyển trong khu vực bảo vệ!"
-                : "Phát hiện tài sản quan trọng đã bị di dời!";
-
-        emailService.sendDetailedSecurityAlert(mac, subject, alertMsg, report.toString());
-
-        // 7. Cập nhật mốc thời gian vừa gửi thành công
+        emailService.sendListEmail(recipients, subject, body);
         lastEmailSentMap.put(key, LocalDateTime.now());
     }
-
-    // 7. Thêm hàm để App Flutter Bật/Tắt cờ gửi mail
     @Transactional
     public void updateMailFlags(String mac, boolean intruder, boolean asset) {
         Device device = deviceRepository.findByMacAddress(mac)
@@ -546,5 +608,18 @@ public class DeviceService {
         device.setIsIntruderMailEnabled(intruder);
         device.setIsAssetMailEnabled(asset);
         deviceRepository.save(device);
+    }
+    // THÊM: Xử lý Bật/Tắt chế độ khẩn cấp từ Server
+    @Transactional
+    public String setEmergencyMode(String macAddress, boolean isEmergency) {
+        Device device = deviceRepository.findByMacAddress(macAddress)
+                .orElseThrow(() -> new RuntimeException("Không tìm thấy thiết bị!"));
+
+        // isEmergency = true -> "ON" (Bật khẩn cấp), false -> "OFF" (Tắt)
+        String status = isEmergency ? "ON" : "OFF";
+        device.setAlarmStatus(status);
+        deviceRepository.save(device);
+
+        return status;
     }
 }
